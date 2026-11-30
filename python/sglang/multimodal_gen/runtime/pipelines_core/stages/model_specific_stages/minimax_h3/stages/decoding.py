@@ -573,10 +573,9 @@ class MiniMaxH3DecodingStage(DecodingStage):
         batch_size: int,
         runtime_owned: bool = False,
     ) -> torch.Tensor:
-        frames = _required_tensor(
-            video_vae.processor.revert_tensor(frames, runtime_owned=runtime_owned),
-            "video_vae.processor.revert_tensor",
-        )
+        if getattr(video_vae, "taeh3_decoder", None) is None:
+            frames = video_vae.processor.revert_tensor(frames, runtime_owned=runtime_owned)
+        frames = _required_tensor(frames, "video_vae output frames")
         frames = _canonical_visual_video_frames(frames, batch_size=batch_size)
         frames = _crop_to_target_canvas(batch, frames)
         if frames.dtype != torch.float32 or not frames.is_contiguous():
@@ -710,11 +709,16 @@ class MiniMaxH3DecodingStage(DecodingStage):
             if selected_video_vae.training:
                 selected_video_vae.eval()
             visual_arch_config = server_args.pipeline_config.vae_config.arch_config
-            visual_decode_latent = _reverse_normalize_latents(
-                visual_latent,
-                mean_values=visual_arch_config.latents_mean,
-                std_values=visual_arch_config.latents_std,
-                name="video_vae",
+            tiny_decoder = getattr(selected_video_vae, "taeh3_decoder", None)
+            visual_decode_latent = (
+                visual_latent
+                if tiny_decoder is not None
+                else _reverse_normalize_latents(
+                    visual_latent,
+                    mean_values=visual_arch_config.latents_mean,
+                    std_values=visual_arch_config.latents_std,
+                    name="video_vae",
+                )
             )
             video_vae_dtype = resolve_decode_precision(server_args, "video_vae")
             visual_autocast_enabled = autocast_enabled_for_device(
@@ -727,10 +731,14 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 server_args.disable_autocast,
                 enabled=visual_autocast_enabled,
             ):
-                video_decode = self._get_vae_decode_fn(
-                    selected_video_vae,
-                    server_args,
-                    decode_fn=selected_video_vae.decode_base,
+                video_decode = (
+                    tiny_decoder.decode
+                    if tiny_decoder is not None
+                    else self._get_vae_decode_fn(
+                        selected_video_vae,
+                        server_args,
+                        decode_fn=selected_video_vae.decode_base,
+                    )
                 )
                 finish_frames = functools.partial(
                     self._finish_visual_frames,

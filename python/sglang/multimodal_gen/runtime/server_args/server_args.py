@@ -743,6 +743,28 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_batching()
         self._validate_breakable_cuda_graph()
         self._validate_minimax_h3_adaln()
+        taeh3_path = getattr(
+            getattr(self.pipeline_config, "vae_config", None), "taehv_checkpoint_path", None
+        )
+        if taeh3_path:
+            from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+                MiniMaxH3PipelineConfig,
+            )
+
+            if not isinstance(self.pipeline_config, MiniMaxH3PipelineConfig):
+                raise ValueError(
+                    "--vae-config.taehv-checkpoint-path requires MiniMax H3 video"
+                )
+            if self.pipeline_config.vae_config.arch_config.vit_decoder_2d:
+                raise ValueError("TAEH3 is a video decoder, not MiniMax H3 Image")
+            if self.minimax_h3_lightvae_decoder_path:
+                raise ValueError("Select either TAEH3 or LightVAE, not both")
+            if not os.path.isfile(os.path.expanduser(taeh3_path)):
+                raise ValueError("MiniMax H3 TAEH3 decoder file does not exist")
+            if self.enable_torch_compile:
+                raise ValueError("TAEH3 currently requires --enable-torch-compile false")
+            if self.is_explicit_layerwise_offload_component("video_vae"):
+                raise ValueError("TAEH3 does not support video_vae layerwise offload")
         if self.minimax_h3_lightvae_decoder_path:
             from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
                 MiniMaxH3PipelineConfig,

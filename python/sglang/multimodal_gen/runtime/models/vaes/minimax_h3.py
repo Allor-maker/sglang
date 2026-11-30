@@ -103,6 +103,11 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             )
 
     def prepare_decoder_autocast_weights(self, dtype) -> int:
+        tiny = getattr(self, "taeh3_decoder", None)
+        if tiny is not None:
+            if next(tiny.parameters()).dtype != dtype:
+                tiny.to(dtype=dtype)
+            return 0
         return self.decoder.prepare_autocast_linear_weights(dtype)
 
 

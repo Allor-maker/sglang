@@ -220,7 +220,17 @@ def _load_store(path: str) -> dict:
     return _load_safetensors_file(path)
 
 
-def _maybe_load_lightvae_decoder(vae, server_args, component_type):
+def _maybe_load_minimax_h3_decoder(vae, server_args, component_type):
+    taeh3_path = getattr(
+        server_args.pipeline_config.vae_config, "taehv_checkpoint_path", None
+    )
+    if taeh3_path and component_type in ("vae", "video_vae"):
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_taeh3 import (
+            load_minimax_h3_taeh3_decoder,
+        )
+
+        load_minimax_h3_taeh3_decoder(vae, taeh3_path)
+        return
     path = server_args.minimax_h3_lightvae_decoder_path
     if path and component_type in ("vae", "video_vae"):
         from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_lightvae import (
@@ -316,6 +326,8 @@ def _hold_decoder_weights_in_decode_dtype(
     """
     component_type = component_type or _normalize_component_type(component_name)
     if component_type not in ("vae", "video_vae"):
+        return
+    if getattr(vae, "taeh3_decoder", None) is not None:
         return
     if envs.SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST:
         return
@@ -588,7 +600,12 @@ class VAELoader(WeightOverrideComponentLoader):
         server_args.model_paths[component_name] = component_model_path
         native_only = self.is_native_only_component(server_args, component_name)
         if (
-            server_args.minimax_h3_lightvae_decoder_path
+            (
+                server_args.minimax_h3_lightvae_decoder_path
+                or getattr(
+                    server_args.pipeline_config.vae_config, "taehv_checkpoint_path", None
+                )
+            )
             and self.structural_component_type(component_name) in ("vae", "video_vae")
         ):
             native_only = True
@@ -759,7 +776,7 @@ class VAELoader(WeightOverrideComponentLoader):
                     logger.info(
                         "VAE: converted %d Conv3d weights to channels_last_3d", n
                     )
-            _maybe_load_lightvae_decoder(vae, server_args, component_type)
+            _maybe_load_minimax_h3_decoder(vae, server_args, component_type)
             _hold_decoder_weights_in_decode_dtype(vae, server_args, component_name)
             return current_platform.optimize_vae(vae)
 
@@ -833,7 +850,7 @@ class VAELoader(WeightOverrideComponentLoader):
             if n > 0:
                 logger.info("VAE: converted %d Conv3d weights to channels_last_3d", n)
 
-        _maybe_load_lightvae_decoder(vae, server_args, component_type)
+        _maybe_load_minimax_h3_decoder(vae, server_args, component_type)
         _hold_decoder_weights_in_decode_dtype(
             vae,
             server_args,
