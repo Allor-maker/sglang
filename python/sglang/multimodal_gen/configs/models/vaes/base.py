@@ -114,6 +114,7 @@ class VAEConfig(ModelConfig):
     use_parallel_decode: bool = True
     parallel_decode_mode: str = AUTO_PARALLEL_DECODE_MODE
     auto_parallel_decode_min_latent_elements_per_rank: int = 4096
+    taehv_checkpoint_path: str | None = None
 
     def __post_init__(self):
         self.blend_num_frames = (
@@ -236,6 +237,14 @@ class VAEConfig(ModelConfig):
             default=None,
             help="MiniMax H3 decoder tile batch cap (NPU: at most 2); "
             "1 keeps one tile per forward. Requires lossless/high request quality.",
+        )
+        parser.add_argument(
+            f"--{prefix}.taehv-checkpoint-path",
+            type=str,
+            dest=f"{prefix.replace('-', '_')}.taehv_checkpoint_path",
+            default=None,
+            help="MiniMax H3 approximate tiny video decoder: official taeh3.pth "
+            "or taeh3.safetensors; mutually exclusive with LightVAE.",
         )
         parser.add_argument(
             f"--{prefix}.parallel-decode-mode",
