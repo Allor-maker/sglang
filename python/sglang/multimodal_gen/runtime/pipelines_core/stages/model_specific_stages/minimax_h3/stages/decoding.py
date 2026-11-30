@@ -767,6 +767,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
                             enabled=server_args.enable_minimax_h3_vae_npu_graph,
                             is_warmup=batch.is_warmup,
                             residency=server_args.canonical_residency_mode("video_vae"),
+                            mode=server_args.minimax_h3_vae_npu_graph_mode,
                         ),
                     ):
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)

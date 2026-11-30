@@ -509,6 +509,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # Compilation
     enable_torch_compile: bool = False
     enable_minimax_h3_vae_npu_graph: bool = False
+    minimax_h3_vae_npu_graph_mode: str = "full"
     regional_compile: bool = False
 
     # PyTorch's two approximate numerics defaults, set explicitly per worker
@@ -2716,9 +2717,17 @@ class ServerArgs(DisaggServerArgsMixin):
             "--enable-minimax-h3-vae-npu-graph",
             action=StoreBoolean,
             default=ServerArgs.enable_minimax_h3_vae_npu_graph,
-            help="Experimental MiniMax H3 video VAE NPU graph segments; "
-            "attention stays eager. Requires resident video_vae weights and "
+            help="Experimental MiniMax H3 video VAE tile graphs. "
+            "Requires resident video_vae weights and "
             "server warmup with the served video shapes.",
+        )
+        parser.add_argument(
+            "--minimax-h3-vae-npu-graph-mode",
+            choices=("full", "piecewise"),
+            default=ServerArgs.minimax_h3_vae_npu_graph_mode,
+            help="VAE NPU graph boundary: full captures the complete tile decoder "
+            "including attention; piecewise leaves attention eager. Capture "
+            "failures require a server restart before changing modes.",
         )
         parser.add_argument(
             "--regional-compile",

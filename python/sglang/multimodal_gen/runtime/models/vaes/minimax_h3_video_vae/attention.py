@@ -197,6 +197,7 @@ class Attention(nn.Module):
     ):
         super().__init__()
         self.dim_head = dim_head
+        self.npu_graph_eager_attention = True
         self.heads = heads
         self.attn_inner_dim = dim_head * heads
         self.embed_dim = embed_dim if embed_dim is not None else self.attn_inner_dim
@@ -270,7 +271,11 @@ class Attention(nn.Module):
             if rotary_pos_emb is not None:
                 query, key = apply_rotary_pos_emb_qk(query, key, rotary_pos_emb)
 
-        if current_platform.is_npu() and is_in_breakable_cuda_graph():
+        if (
+            self.npu_graph_eager_attention
+            and current_platform.is_npu()
+            and is_in_breakable_cuda_graph()
+        ):
             hidden_states = self._attention_core_graph(query, key, value)
         else:
             hidden_states = self._attention_core(query, key, value)
