@@ -230,6 +230,29 @@ def _maybe_load_lightvae_decoder(vae, server_args, component_type):
         load_minimax_h3_lightvae_decoder(vae, path)
 
 
+def _maybe_enable_minimax_h3_audio_npu_fir(vae, server_args, component_type):
+    if (
+        not server_args.enable_minimax_h3_audio_vae_npu_fir
+        or component_type != "audio_vae"
+    ):
+        return
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3AudioVAE
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_audio_vae.npu_fir import (
+        install_decoder_fir,
+    )
+
+    if not current_platform.is_npu() or type(vae) is not MiniMaxH3AudioVAE:
+        raise ValueError("NPU audio FIR packing requires the native MiniMax H3 audio VAE")
+    installed = install_decoder_fir(vae.decoder)
+    if not installed:
+        raise ValueError("No supported MiniMax H3 audio decoder FIR filters found")
+    logger.info(
+        "MiniMax H3 NPU audio VAE: installed C16/polyphase FIR on %d decoder "
+        "filters; FP32 eval only; stage upsamplers and encoder unchanged",
+        installed,
+    )
+
+
 def _assign_matching_store(vae, mapped: dict, dtype: torch.dtype) -> bool:
     """Adopt a decode-dtype store if it matches the module, else refuse."""
     state = vae.state_dict()
@@ -760,6 +783,7 @@ class VAELoader(WeightOverrideComponentLoader):
                         "VAE: converted %d Conv3d weights to channels_last_3d", n
                     )
             _maybe_load_lightvae_decoder(vae, server_args, component_type)
+            _maybe_enable_minimax_h3_audio_npu_fir(vae, server_args, component_type)
             _hold_decoder_weights_in_decode_dtype(vae, server_args, component_name)
             return current_platform.optimize_vae(vae)
 
@@ -834,6 +858,7 @@ class VAELoader(WeightOverrideComponentLoader):
                 logger.info("VAE: converted %d Conv3d weights to channels_last_3d", n)
 
         _maybe_load_lightvae_decoder(vae, server_args, component_type)
+        _maybe_enable_minimax_h3_audio_npu_fir(vae, server_args, component_type)
         _hold_decoder_weights_in_decode_dtype(
             vae,
             server_args,

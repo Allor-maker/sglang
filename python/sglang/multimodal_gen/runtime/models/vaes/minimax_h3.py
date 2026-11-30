@@ -91,9 +91,8 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
         # opts into batching, without installing those platforms' fused ops.
         self._sgl_gate = VaeFastPathGate()
         if current_platform.is_npu():
-            self.decoder_tile_batch = (
-                min(config.decoder_tile_batch, 2) if config.decoder_tile_batch else 2
-            )
+            # Honor the configured cap, including 0 = all local tiles.
+            self.decoder_tile_batch = config.decoder_tile_batch
             self.window_batch = 1
             register_vae_fast_path_gate(self, self._sgl_gate)
             logger.info(
