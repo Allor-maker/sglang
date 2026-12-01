@@ -746,6 +746,14 @@ class ServerArgs(DisaggServerArgsMixin):
         taeh3_path = getattr(
             getattr(self.pipeline_config, "vae_config", None), "taehv_checkpoint_path", None
         )
+        if getattr(
+            getattr(self.pipeline_config, "vae_config", None),
+            "taehv_spatial_parallel",
+            False,
+        ) and not taeh3_path:
+            raise ValueError(
+                "TAEHV spatial parallel requires --vae-config.taehv-checkpoint-path"
+            )
         if taeh3_path:
             from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
                 MiniMaxH3PipelineConfig,
