@@ -150,9 +150,11 @@ class MiniMaxH3AdalnHostTier:
         self._free_pages = list(range(num_pages))
         self._plans: dict[tuple[int, ...], _HostPlan] = {}
         self._groups: OrderedDict[tuple[tuple[int, ...], ...], tuple] = OrderedDict()
+        self._device_module = torch.get_device_module(device)
+        self._device = device
         self._stream = (
-            torch.cuda.Stream(device=device)
-            if device.type == "cuda" and self.pinned
+            self._device_module.Stream(device=device)
+            if device.type in ("cuda", "npu") and self.pinned
             else None
         )
         self.stats: MiniMaxH3AdalnCacheStats | None = None
@@ -166,14 +168,14 @@ class MiniMaxH3AdalnHostTier:
     def fence_prepare_start(self) -> None:
         if self._stream is None:
             return
-        current = torch.cuda.current_stream()
+        current = self._device_module.current_stream(self._device)
         self._stream.wait_stream(current)
         current.wait_stream(self._stream)
 
     def fence_gpu_reads(self) -> None:
         if self._stream is None:
             return
-        torch.cuda.current_stream().wait_stream(self._stream)
+        self._device_module.current_stream(self._device).wait_stream(self._stream)
 
     def synchronize(self) -> None:
         if self._stream is not None:
@@ -261,7 +263,7 @@ class MiniMaxH3AdalnHostTier:
 
         if self._stream is not None:
             # Order the D2H reads after the build's slab writes.
-            self._stream.wait_stream(torch.cuda.current_stream())
+            self._stream.wait_stream(self._device_module.current_stream(self._device))
         staged: dict[tuple[int, ...], _HostPlan] = {}
         with self._stream_ctx():
             for key, (slot, length) in new_plans.items():
@@ -287,7 +289,7 @@ class MiniMaxH3AdalnHostTier:
     def _stream_ctx(self):
         if self._stream is None:
             return nullcontext()
-        return torch.cuda.stream(self._stream)
+        return self._device_module.stream(self._stream)
 
     def _unpin(self, key) -> None:
         plan = self._plans[key]
@@ -374,10 +376,37 @@ def _all_ranks_min(value: int, *, device: torch.device) -> int:
     probe = torch.tensor(
         [value],
         dtype=torch.int64,
-        device=device if device.type == "cuda" else "cpu",
+        device=device if device.type in ("cuda", "npu") else "cpu",
     )
     probe = get_world_group().all_reduce(probe, op=torch.distributed.ReduceOp.MIN)
     return int(probe.item())
+
+
+def _add_lora_projection(out, x, a, b, strength, alpha, runtime_scale):
+    """Use the resident LoRA wrapper's arithmetic on a single TP output shard."""
+    from sglang.multimodal_gen.runtime.layers.lora.linear import (
+        BaseLayerWithLoRA,
+        _add_lora_delta_in_gemm,
+        _can_add_lora_delta_in_gemm,
+        _compute_lora_delta,
+        _lora_compute_dtype,
+    )
+
+    dtype = _lora_compute_dtype(x, a.dtype)
+    x = x.to(dtype=dtype)
+    a = a.to(device=x.device, dtype=dtype, non_blocking=True)
+    b = b.to(device=x.device, dtype=dtype, non_blocking=True)
+    rank = a.shape[0]
+    if _can_add_lora_delta_in_gemm(out, a, b):
+        scale = strength * runtime_scale
+        if alpha != rank:
+            scale *= alpha / rank
+        return _add_lora_delta_in_gemm(out, x, a, b, scale)
+    delta = _compute_lora_delta(x, a, b)
+    delta = BaseLayerWithLoRA._scale_lora_delta(
+        delta, runtime_scale, rank, alpha, strength
+    )
+    return out + delta.to(dtype=out.dtype)
 
 
 class MiniMaxH3AdalnCache(nn.Module):
@@ -438,6 +467,33 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._host_tier: MiniMaxH3AdalnHostTier | None = None
         self.stats = MiniMaxH3AdalnCacheStats()
         self.rebuilds = 0
+        self._lora_adapters = []
+        self._runtime_lora_scale = 1.0
+        self._lora_identity = None
+
+    def set_lora_state(self, adapters, *, identity, runtime_scale):
+        """Bind active adapters and discard plans built with previous conditioning."""
+        if identity == self._lora_identity:
+            return
+        if self.path is not None and adapters:
+            raise ValueError("Prebuilt AdaLN sidecars cannot apply AdaLN LoRA")
+        if adapters and self.precision != "match":
+            raise ValueError("Online AdaLN LoRA requires match precision (ADALN_FP32=0)")
+        self.invalidate()
+        self._lora_adapters = adapters
+        self._runtime_lora_scale = runtime_scale
+        self._lora_identity = identity
+        projections = sum(
+            key.endswith(".adaln_proj.linear.lora_A")
+            for adapter, _, _ in adapters
+            for key in adapter
+        )
+        if projections:
+            logger.info(
+                "MiniMax H3 online AdaLN: %d LoRA projection(s), "
+                "TP-sharded dynamic deltas; cached plans invalidated",
+                projections,
+            )
 
     def load(self, device: torch.device) -> None:
         if self.path is None:
@@ -753,7 +809,13 @@ class MiniMaxH3AdalnCache(nn.Module):
     ) -> None:
         with ExitStack() as stack:
             handles = [
-                stack.enter_context(safe_open(f, framework="pt", device=str(device)))
+                stack.enter_context(
+                    safe_open(
+                        f,
+                        framework="pt",
+                        device="cpu" if device.type == "npu" else str(device),
+                    )
+                )
                 for f in self.weight_files
             ]
             index = {name: h for h in handles for name in h.keys()}
@@ -767,10 +829,30 @@ class MiniMaxH3AdalnCache(nn.Module):
                     tensor = index[name].get_slice(name)[start : start + shard]
                 if self.precision == "fp32":
                     tensor = tensor.float()
-                return tensor
+                return tensor.to(device)
 
-            def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
+            def project(prefix, adaln_input, weight, bias):
                 out = nn.functional.linear(adaln_input, weight, bias)
+                for adapter, strength, alpha in self._lora_adapters:
+                    a = adapter.get(prefix + ".lora_A")
+                    if a is None or strength == 0 or self._runtime_lora_scale == 0:
+                        continue
+                    b = adapter[prefix + ".lora_B"]
+                    width = out.shape[-1]
+                    b = b[tp_rank * width : (tp_rank + 1) * width]
+                    layer_alpha = adapter.get(prefix + ".alpha")
+                    effective_alpha = (
+                        float(layer_alpha.item()) if layer_alpha is not None else alpha
+                    )
+                    out = _add_lora_projection(
+                        out,
+                        adaln_input,
+                        a,
+                        b,
+                        strength,
+                        a.shape[0] if effective_alpha is None else effective_alpha,
+                        self._runtime_lora_scale,
+                    )
                 return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
 
             for layer in range(self.num_layers):
@@ -779,14 +861,16 @@ class MiniMaxH3AdalnCache(nn.Module):
                 bias = read_shard(f"{prefix}.bias", self.block_width)
                 for slot, length, adaln_input in slots:
                     self.block_params[slot, :length, layer] = project(
-                        adaln_input, weight, bias
+                        prefix, adaln_input, weight, bias
                     )
                 del weight, bias
             prefix = "final_layer.adaln_proj.linear"
             weight = read_shard(f"{prefix}.weight", self.final_width)
             bias = read_shard(f"{prefix}.bias", self.final_width)
             for slot, length, adaln_input in slots:
-                self.final_params[slot, :length] = project(adaln_input, weight, bias)
+                self.final_params[slot, :length] = project(
+                    prefix, adaln_input, weight, bias
+                )
             del weight, bias
 
     def resolve_slots(

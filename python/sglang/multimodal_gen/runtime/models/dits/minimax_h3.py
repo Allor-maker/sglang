@@ -2423,7 +2423,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
     def prepare_lora_adapter(
         self, adapter: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        """Project released-checkpoint AdaLN LoRAs onto pruned coordinates."""
+        """Validate online AdaLN LoRAs or project them onto pruned coordinates."""
         _reject_non_lora_delta_tensors(adapter)
         endpoint_keys = [
             key for key in adapter if key.startswith("endpoint_time_embedder.")
@@ -2453,7 +2453,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                         f"HyperFlow target was not converted to a LoRA layer: {name}"
                     )
         if self._adaln_precomputed:
-            _reject_adaln_lora(list(adapter))
+            if self.adaln_cache.weight_files is None:
+                _reject_adaln_lora(list(adapter))
+            else:
+                self._validate_online_adaln_lora(adapter)
         full_width = self.arch.adaln_affine_input_dim
         if full_width is None:
             return adapter
@@ -2511,6 +2514,49 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         )
         return projected
 
+    def set_lora_state_provider(self, provider) -> None:
+        # Read the pipeline's committed state at request preparation, after
+        # adapter/strength/deactivation changes have completed.
+        if self.adaln_cache is not None and self.adaln_cache.weight_files is not None:
+            self.__dict__["_online_adaln_lora_provider"] = provider
+
+    def get_cached_lora_layer_names(self) -> set[str]:
+        if self.adaln_cache is None or self.adaln_cache.weight_files is None:
+            return set()
+        return {
+            *(f"blocks.{i}.adaln_proj.linear" for i in range(self.arch.num_layers)),
+            "final_layer.adaln_proj.linear",
+        }
+
+    def _validate_online_adaln_lora(self, adapter) -> None:
+        expected = self.get_cached_lora_layer_names()
+        names = {key.rsplit(".", 1)[0] for key in adapter if "adaln_proj" in key}
+        for name in names:
+            if name not in expected:
+                raise ValueError(f"Unsupported online AdaLN LoRA target: {name}")
+            allowed = {name + suffix for suffix in (".lora_A", ".lora_B", ".alpha")}
+            if any(key.startswith(name + ".") and key not in allowed for key in adapter):
+                raise ValueError(f"Unsupported online AdaLN LoRA tensor: {name}")
+            a = adapter.get(name + ".lora_A")
+            b = adapter.get(name + ".lora_B")
+            width = (
+                self.arch.final_adaln_out_features
+                if name.startswith("final_layer.")
+                else self.arch.adaln_out_features
+            )
+            if (
+                a is None
+                or b is None
+                or a.ndim != 2
+                or b.ndim != 2
+                or a.shape[0] < 1
+                or a.shape[1] != self.arch.time_embed_dim
+                or b.shape != (width, a.shape[0])
+                or not a.is_floating_point()
+                or not b.is_floating_point()
+            ):
+                raise ValueError(f"Invalid online AdaLN LoRA A/B shapes for {name}")
+
     def prepare_adaln_plans(
         self, step_timesteps: list[torch.Tensor]
     ) -> torch.Tensor | None:
@@ -2526,6 +2572,23 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         cache = self.adaln_cache
         if cache is None:
             return None
+        if cache.weight_files is not None:
+            from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+            from sglang.multimodal_gen.runtime.managers.forward_context import (
+                request_allows_lossless,
+            )
+
+            runtime_scale = BaseLayerWithLoRA._runtime_lora_scale()
+            provider = self.__dict__.get("_online_adaln_lora_provider")
+            cache.set_lora_state(
+                [] if provider is None else provider(),
+                identity=(
+                    conditioning_weights_epoch(),
+                    request_allows_lossless(),
+                    runtime_scale,
+                ),
+                runtime_scale=runtime_scale,
+            )
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
