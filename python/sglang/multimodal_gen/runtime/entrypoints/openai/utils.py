@@ -616,17 +616,21 @@ async def process_generation_batch(
                 f"Model generation failed. Error from scheduler: {result.error}"
             )
 
+        discard_video_output = not batch.save_output and (batch.extra or {}).get(
+            "_discard_video_output", False
+        )
         if (
-            result.output is None
+            not discard_video_output
+            and result.output is None
             and result.output_file_paths is None
             and result.raw_frame_batches is None
         ):
             raise RuntimeError("Model generation returned no output.")
 
         save_file_path_list = []
-        if result.output_file_paths:
+        if not discard_video_output and result.output_file_paths:
             save_file_path_list = result.output_file_paths
-        elif result.output is not None:
+        elif not discard_video_output and result.output is not None:
             num_outputs = len(result.output)
             image_bytes = [] if batch.return_image_bytes else None
             save_file_path_list = save_outputs(

@@ -1119,6 +1119,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         req: Req,
         save_output_paths: Callable[[OutputBatch], None],
     ) -> None:
+        if not req.save_output and (req.extra or {}).get("_discard_video_output"):
+            # Match normal file export's completion boundary without copying
+            # RGB/audio to the API process or running a video encoder.
+            if not current_platform.is_cpu():
+                torch.get_device_module(current_platform.device_type).synchronize()
+            output_batch.output = None
+            output_batch.audio = None
+            output_batch.audio_sample_rate = None
+            return
         if req.return_raw_frames:
             self._materialize_raw_frame_transport(output_batch, req)
         elif self._encodes_on_output_rank(req):
