@@ -508,6 +508,9 @@ class ServerArgs(DisaggServerArgsMixin):
     # ComfyUI integration
     comfyui_mode: bool = False
 
+    # Experimental MiniMax H3 audio decoder FIR packing.
+    enable_minimax_h3_audio_vae_npu_fir: bool = False
+
     # Compilation
     enable_torch_compile: bool = False
     regional_compile: bool = False
@@ -786,6 +789,17 @@ class ServerArgs(DisaggServerArgsMixin):
                 os.path.expanduser(self.minimax_h3_lightvae_decoder_path)
             ):
                 raise ValueError("MiniMax H3 LightVAE decoder file does not exist")
+        if self.enable_minimax_h3_audio_vae_npu_fir:
+            from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+                MiniMaxH3PipelineConfig,
+            )
+
+            if not current_platform.is_npu() or not isinstance(
+                self.pipeline_config, MiniMaxH3PipelineConfig
+            ):
+                raise ValueError(
+                    "--enable-minimax-h3-audio-vae-npu-fir requires MiniMax H3 on NPU"
+                )
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
 
@@ -2744,6 +2758,14 @@ class ServerArgs(DisaggServerArgsMixin):
             help="Path to a text file containing prompts (one per line) for batch processing",
         )
 
+        parser.add_argument(
+            "--enable-minimax-h3-audio-vae-npu-fir",
+            action=StoreBoolean,
+            default=ServerArgs.enable_minimax_h3_audio_vae_npu_fir,
+            help="Experimental MiniMax H3 audio decoder FIR channel packing on NPU. "
+            "FP32 inference only; preserves the reference audio encoder. "
+            "Validate waveform accuracy and latency on the target NPU.",
+        )
         parser.add_argument(
             "--enable-torch-compile",
             action=StoreBoolean,
