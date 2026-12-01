@@ -1115,11 +1115,10 @@ class LoRAPipeline(ComposedPipelineBase):
         report_unused: bool,
     ) -> None:
         adapter = self.lora_adapters[nickname]
-        matched = any(
-            _has_lora_pair(adapter, name)
-            for _, layers in target_modules
-            for name in layers
-        )
+        target_layers = {name for _, layers in target_modules for name in layers}
+        for module_name, _ in target_modules:
+            target_layers.update(self._cached_lora_layer_names(module_name))
+        matched = any(_has_lora_pair(adapter, name) for name in target_layers)
         if matched and not report_unused:
             return
         suffixes = (".lora_A", ".lora_B", ".lora_output_offset")
@@ -1136,7 +1135,7 @@ class LoRAPipeline(ComposedPipelineBase):
             name
             for name in adapter_layers
             if not _has_lora_pair(adapter, name)
-            or not any(name in layers for _, layers in target_modules)
+            or name not in target_layers
         )
         if unmatched:
             logger.info(
@@ -1148,7 +1147,39 @@ class LoRAPipeline(ComposedPipelineBase):
                 ", ".join(unmatched[:8]),
             )
 
+    def _cached_lora_layer_names(self, module_name):
+        names = getattr(self.modules[module_name], "get_cached_lora_layer_names", None)
+        return {
+            name
+            for name in (() if names is None else names())
+            if self.is_target_layer(name)
+            and not any(excluded in name for excluded in self.exclude_lora_layers)
+        }
+
+    def _active_lora_state(self, module_name):
+        names = self._cached_lora_layer_names(module_name)
+        nicknames, strengths = self.cur_adapter_config.get(module_name, ([], []))
+        state = []
+        for nickname, strength in zip(nicknames, strengths):
+            adapter = {
+                key: value
+                for key, value in self.lora_adapters[nickname].items()
+                if key.rsplit(".", 1)[0] in names
+            }
+            if adapter:
+                state.append(
+                    (adapter, strength, self.loaded_adapter_alphas.get(nickname))
+                )
+        return state
+
     def _invalidate_lora_conditioning(self):
+        # Some DiTs stream large projections instead of keeping resident
+        # modules. Give their derived caches the same committed adapter state.
+        for name in ("transformer", "transformer_2", "fake_score_transformer"):
+            module = self.modules.get(name)
+            bind = getattr(module, "set_lora_state_provider", None)
+            if bind is not None:
+                bind(lambda name=name: self._active_lora_state(name))
         # LoRA targets DiTs; unrelated text and VAE weights remain unchanged
         invalidate_conditioning_caches(
             module
@@ -1658,7 +1689,9 @@ class LoRAPipeline(ComposedPipelineBase):
 
         for module_name, lora_layers_dict in target_modules:
             if not self.is_lora_merged.get(module_name, False):
-                if self._has_active_unmerged_lora(lora_layers_dict):
+                if self._has_active_unmerged_lora(
+                    lora_layers_dict
+                ) or self._active_lora_state(module_name):
                     for layer in lora_layers_dict.values():
                         if not layer.disable_lora:
                             layer.disable_lora = True

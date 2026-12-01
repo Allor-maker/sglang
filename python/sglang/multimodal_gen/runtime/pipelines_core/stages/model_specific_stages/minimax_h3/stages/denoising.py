@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -25,6 +25,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
 from sglang.multimodal_gen.runtime.layers.attention.backends.cube_sparse_attn import (
     CubeSparseAttentionMetadata,
     CubeSparseAttentionMetadataBuilder,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    set_forward_context,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -954,6 +957,16 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
                 renoise_generator = torch.Generator(device=device).manual_seed(seed)
             with (
+                # Online AdaLN plans must use the same quality and runtime
+                # LoRA scale as the subsequent per-step _forward_dit calls.
+                (
+                    set_forward_context(
+                        current_timestep=0, attn_metadata=None, forward_batch=batch
+                    )
+                    if model.adaln_cache is not None
+                    and model.adaln_cache.weight_files is not None
+                    else nullcontext()
+                ),
                 maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
                 self.progress_bar(
                     total=len(sigmas_video) - 1,
@@ -1092,11 +1105,21 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 )
                 _precompute_rope_cache(transformer, branch, device=self.device)
 
-            with self.progress_bar(
-                total=len(batch.sigmas) - 1,
-                batch=batch,
-                desc="minimax_h3 image denoise",
-            ) as progress_bar:
+            with (
+                (
+                    set_forward_context(
+                        current_timestep=0, attn_metadata=None, forward_batch=batch
+                    )
+                    if transformer.adaln_cache is not None
+                    and transformer.adaln_cache.weight_files is not None
+                    else nullcontext()
+                ),
+                self.progress_bar(
+                    total=len(batch.sigmas) - 1,
+                    batch=batch,
+                    desc="minimax_h3 image denoise",
+                ) as progress_bar,
+            ):
 
                 def on_step(_step):
                     progress_bar.update()
@@ -1162,10 +1185,6 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         num_steps: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Route the custom full loop through the native denoising runner."""
-
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            set_forward_context,
-        )
 
         # H3 resolves transformer component overrides lazily, so its actual
         # model backend may differ from the stage's default metadata backend.
