@@ -286,7 +286,6 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "upscaling_model_path": request.upscaling_model_path,
         "upscaling_scale": request.upscaling_scale,
         "output_path": request.output_path,
-        "save_output": request.save_output,
         "quality": request_extra_value(request, "quality"),
         "output_compression": request.output_compression,
         "x264_preset": request.x264_preset,
@@ -331,10 +330,7 @@ def _video_job_from_sampling(
         "size": size_str,
         "seconds": str(seconds),
         "quality": "standard",
-        "save_output": sampling.save_output,
-        "file_path": (
-            os.path.abspath(sampling.output_file_path()) if sampling.save_output else None
-        ),
+        "file_path": os.path.abspath(sampling.output_file_path()),
     }
 
 
@@ -363,24 +359,6 @@ async def _dispatch_job_async(
             batch,
             scheduler_batches=scheduler_batches,
         )
-        if not batch.save_output:
-            update_fields = add_common_data_to_response(
-                {
-                    "status": "completed",
-                    "progress": 100,
-                    "completed_at": int(time.time()),
-                    "save_output": False,
-                    "url": None,
-                    "urls": [],
-                    "file_path": None,
-                    "file_paths": [],
-                    "num_outputs": 0,
-                },
-                request_id=job_id,
-                result=result,
-            )
-            await VIDEO_STORE.update_fields(job_id, update_fields)
-            return
         save_file_path = save_file_path_list[0]
         try:
             final_media_fields = await asyncio.to_thread(
@@ -502,7 +480,6 @@ async def create_video(
     output_compression: Optional[int] = Form(None),
     x264_preset: Optional[str] = Form(None),
     output_path: Optional[str] = Form(None),
-    save_output: bool = Form(True),
     perf_dump_path: Optional[str] = Form(None),
     extra_params: Optional[str] = Form(None),
     extra_body: Optional[str] = Form(None),
@@ -659,7 +636,6 @@ async def create_video(
                     x264_preset=form_value("x264_preset", x264_preset),
                     output_quality=form_value("output_quality", output_quality),
                     output_path=form_value("output_path", output_path),
-                    save_output=form_value("save_output", save_output),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
                     **extra_request_fields,
@@ -746,10 +722,6 @@ async def create_video(
             )
             batch.report_progress = True
             batch.cancellable = True
-            if not req.save_output:
-                # /v1/videos is asynchronous and has no raw-frame response.
-                # Keep the no-export completion small: timing/metrics only.
-                batch.extra["_discard_video_output"] = True
             resources.push_async_callback(_cleanup_video_request, batch)
             # Add diffusers_kwargs if provided.
             if req.diffusers_kwargs:

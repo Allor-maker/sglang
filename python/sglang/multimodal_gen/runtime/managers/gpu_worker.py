@@ -892,6 +892,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     save_output_paths=save_output_paths,
                     output_metrics=output_metrics,
                     deferred=False,
+                    execution_start_time=start_time,
                 )
         except RequestCancelledError as e:
             if propagate_forward_errors and forward_failed:
@@ -967,11 +968,43 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         save_output_paths: Callable[[OutputBatch], None],
         output_metrics: list[Any],
         deferred: bool,
+        execution_start_time: float | None = None,
     ) -> None:
         req_label = req.request_id[:8] if req.request_id else "unnamed"
+        # NPU exports after decode, so these boundaries exclude D2H and MP4
+        # from the first duration. Both start at worker execution, not HTTP
+        # admission; the API generation timer still covers its full round trip.
+        log_output_e2e = (
+            execution_start_time is not None
+            and current_platform.is_npu()
+            and self.is_output_rank
+            and req.save_output
+            and req.return_file_paths_only
+            and not req.is_warmup
+            and not req.suppress_logs
+            and output_batch.output is not None
+            and not output_batch.output_file_paths
+        )
         try:
+            if log_output_e2e:
+                # Otherwise asynchronous DiT/VAE work would be charged to saving.
+                torch.get_device_module(current_platform.device_type).synchronize()
+                save_start_time = time.monotonic()
+                logger.info(
+                    "E2E before saving: %.3f s (request=%s; from worker start)",
+                    save_start_time - execution_start_time,
+                    req_label,
+                )
             with maybe_record_function(f"SAVE_OUTPUTS {req_label}"):
                 self._materialize_output_transport(output_batch, req, save_output_paths)
+            if log_output_e2e:
+                saved_time = time.monotonic()
+                logger.info(
+                    "E2E after saving: %.3f s (request=%s; output saving=%.3f s)",
+                    saved_time - execution_start_time,
+                    req_label,
+                    saved_time - save_start_time,
+                )
             if req.is_warmup and not current_platform.is_cpu():
                 # A warmup saves no output, so nothing waits for its device work;
                 # drain it here or the next request's first blocking op pays for it.
@@ -1119,15 +1152,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         req: Req,
         save_output_paths: Callable[[OutputBatch], None],
     ) -> None:
-        if not req.save_output and (req.extra or {}).get("_discard_video_output"):
-            # Match normal file export's completion boundary without copying
-            # RGB/audio to the API process or running a video encoder.
-            if not current_platform.is_cpu():
-                torch.get_device_module(current_platform.device_type).synchronize()
-            output_batch.output = None
-            output_batch.audio = None
-            output_batch.audio_sample_rate = None
-            return
         if req.return_raw_frames:
             self._materialize_raw_frame_transport(output_batch, req)
         elif self._encodes_on_output_rank(req):

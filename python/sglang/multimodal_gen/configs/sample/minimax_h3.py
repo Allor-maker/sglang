@@ -109,8 +109,9 @@ class MiniMaxH3SamplingParams(SamplingParams):
     ) -> None:
         """Lower generic warmup into one valid native partition request.
 
-        This calls the pre-queue resolver directly because synthetic
-        warmup has its own task/material setup and disables file delivery.
+        This intentionally calls the existing pre-queue resolver directly
+        instead of the public video admission hook: synthetic warmup disables
+        file delivery, while the public H3 contract correctly requires it.
         """
         selected_variant = getattr(server_args, "model_variant", None)
         if self.release_partition is not None:

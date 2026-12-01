@@ -111,7 +111,6 @@ class VideoResponse(BaseModel):
     file_path: Optional[str] = None
     file_paths: Optional[List[Optional[str]]] = None
     num_outputs: Optional[int] = None
-    save_output: bool = True
     peak_memory_mb: Optional[float] = None
     inference_time_s: Optional[float] = None
     revised_prompt: Optional[str] = None
@@ -166,7 +165,6 @@ class VideoGenerationsRequest(BaseModel):
     output_compression: Optional[int] = None
     x264_preset: Optional[str] = None
     output_path: Optional[str] = None
-    save_output: bool = True  # False completes generation without exporting a file.
     diffusers_kwargs: Optional[Dict[str, Any]] = None  # kwargs for diffusers backend
     # Performance profiling
     perf_dump_path: Optional[str] = None
