@@ -248,12 +248,11 @@ class MiniMaxH3VideoModelAdapter:
                 "MiniMax H3 does not support enable_upscaling: the accepted "
                 "delivery contract is the resolved target canvas"
             )
-        if not bool(getattr(sampling_params, "save_output", False)) or not getattr(
+        if bool(getattr(sampling_params, "save_output", False)) and not getattr(
             sampling_params, "output_path", None
         ):
             raise ValueError(
-                "MiniMax H3 DiffGenerator requires save_output=True and a non-empty "
-                "output_path for validated file delivery"
+                "MiniMax H3 requires a non-empty output_path when save_output=True"
             )
         output_mode = getattr(sampling_params, "output_mode", None)
         if output_mode not in (None, "decoded_files"):
@@ -325,6 +324,8 @@ class MiniMaxH3VideoModelAdapter:
         output_paths: list[str],
         batch: Req,
     ) -> dict[str, str]:
+        if not batch.save_output:
+            return {}
         expected_outputs = int(getattr(batch, "num_outputs_per_prompt", 1))
         if len(output_paths) != expected_outputs:
             raise RuntimeError(
