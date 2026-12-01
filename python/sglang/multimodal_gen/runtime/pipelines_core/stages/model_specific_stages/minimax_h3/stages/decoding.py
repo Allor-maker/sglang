@@ -363,7 +363,12 @@ class MiniMaxH3DecodingStage(DecodingStage):
         if self.audio_vae is None:
             result.add_check("output", batch.output, [V.is_tensor, V.with_dims(4)])
             return result
-        if not batch.output_file_paths:
+        spatial_peer = (
+            server_args.pipeline_config.vae_config.taehv_spatial_parallel
+            and model_parallel_is_initialized()
+            and get_decode_parallel_group_coordinator().rank_in_group != 0
+        )
+        if not batch.output_file_paths and not spatial_peer:
             result.add_check("output", batch.output, [V.is_tensor, V.with_dims(5)])
         result.add_check("audio", batch.audio, [V.is_tensor, V.with_dims(3)])
         result.add_check("audio_sample_rate", batch.audio_sample_rate, V.positive_int)
@@ -769,6 +774,13 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         set_forward_context(current_timestep=0, attn_metadata=None),
                     ):
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)
+                        if decoded is None and not (
+                            tiny_decoder is not None
+                            and tiny_decoder.spatial_parallel
+                            and model_parallel_is_initialized()
+                            and get_decode_parallel_group_coordinator().rank_in_group != 0
+                        ):
+                            raise ValueError("video decode returned no frames on output rank")
                     # before closing the encoder, whose x264 and mux tail it overlaps
                     if overlap_audio:
                         owner_audio, output_audio_waveform, owner_exception = (
@@ -787,8 +799,9 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     if stream is not None:
                         stream.abort()
                     raise
-                if output_file_paths is None:
-                    # callbacks borrow slices of decoded; only the final output owns it
+                if output_file_paths is None and decoded is not None:
+                    # Spatial TAEHV peers send only their cores; the output
+                    # rank alone owns and postprocesses the assembled video.
                     visual_frames = finish_frames(decoded, runtime_owned=True)
                 del decoded
 

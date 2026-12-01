@@ -115,6 +115,7 @@ class VAEConfig(ModelConfig):
     parallel_decode_mode: str = AUTO_PARALLEL_DECODE_MODE
     auto_parallel_decode_min_latent_elements_per_rank: int = 4096
     taehv_checkpoint_path: str | None = None
+    taehv_spatial_parallel: bool = False
 
     def __post_init__(self):
         self.blend_num_frames = (
@@ -245,6 +246,14 @@ class VAEConfig(ModelConfig):
             default=None,
             help="MiniMax H3 approximate tiny video decoder: official taeh3.pth "
             "or taeh3.safetensors; mutually exclusive with LightVAE.",
+        )
+        parser.add_argument(
+            f"--{prefix}.taehv-spatial-parallel",
+            action=StoreBoolean,
+            dest=f"{prefix.replace('-', '_')}.taehv_spatial_parallel",
+            default=None,
+            help="Experimental MiniMax H3 TAEHV spatial tiling across decode ranks. "
+            "Keeps full temporal context; assembles RGB only on the output rank.",
         )
         parser.add_argument(
             f"--{prefix}.parallel-decode-mode",
