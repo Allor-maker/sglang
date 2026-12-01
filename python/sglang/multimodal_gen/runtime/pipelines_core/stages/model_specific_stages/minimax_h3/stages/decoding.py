@@ -724,7 +724,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             visual_autocast_enabled = autocast_enabled_for_device(
                 visual_latent, video_vae_dtype, server_args.disable_autocast
             )
-            if visual_autocast_enabled:
+            if visual_autocast_enabled or tiny_decoder is not None:
                 selected_video_vae.prepare_decoder_autocast_weights(video_vae_dtype)
             with autocast_context(
                 video_vae_dtype,
