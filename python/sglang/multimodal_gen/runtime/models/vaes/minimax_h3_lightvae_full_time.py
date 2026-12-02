@@ -67,7 +67,21 @@ def _frame_plan(vae, tokens):
     return pad, head, tail, indices
 
 
-def _spatial_plan(height, width, world, halo):
+def _spatial_plan(height, width, world, halo, tile_size=0):
+    if tile_size:
+        core = tile_size - 2 * halo
+        if core < 1:
+            raise ValueError("LightVAE tile size must exceed twice the halo")
+        rows, cols = math.ceil(height / core), math.ceil(width / core)
+        ys = [i * height // rows for i in range(rows + 1)]
+        xs = [i * width // cols for i in range(cols + 1)]
+        tiles = [
+            (max(0, y0 - halo), min(height, y1 + halo),
+             max(0, x0 - halo), min(width, x1 + halo))
+            for y0, y1 in zip(ys, ys[1:])
+            for x0, x1 in zip(xs, xs[1:])
+        ]
+        return rows, cols, tiles
     choices = []
     for rows in range(1, min(height, world) + 1):
         for cols in range(1, min(width, world // rows) + 1):
@@ -124,25 +138,42 @@ def decode_full_time(vae, z, on_frames=None):
     height, width = z.shape[-2:]
     scale = vae.vae_ratio
     halo = max(1, math.ceil(vae.decoder_tile_overlap_min / scale))
-    rows, cols, tiles = _spatial_plan(height, width, world, halo)
+    tile_pixels = vae.sglang_config.lightvae_full_time_tile_size
+    if tile_pixels and tile_pixels % scale:
+        raise ValueError(f"LightVAE tile size must be a multiple of {scale}")
+    rows, cols, tiles = _spatial_plan(
+        height, width, world, halo, tile_pixels // scale
+    )
+    # Largest full-time token sequence per forward; suffix/register tokens
+    # are reported too, so logs expose the attention workload being compared.
+    largest_area = max((y1-y0) * (x1-x0) for y0,y1,x0,x1 in tiles)
+    sequence_tokens = z.shape[2] * largest_area + 1 + vae.decoder.num_register_tokens
     if rank == 0:
         logger.info(
-            "LightVAE full-time decode: %dx%d grid on %d ranks, %d latent time positions, "
-            "halo=%d, %d output frames; FFN/projection chunks=%d tokens; RGB blended on rank0",
-            rows, cols, world, z.shape[2], halo, len(frame_indices),
+            "LightVAE full-time decode: %dx%d grid (%d tiles) on %d ranks, "
+            "%d latent time positions, halo=%d, %d output frames; "
+            "max sequence=%d tokens; FFN/projection chunks=%d tokens; RGB blended on rank0",
+            rows, cols, len(tiles), world, z.shape[2], halo, len(frame_indices),
+            sequence_tokens,
             vae.sglang_config.lightvae_chunk_tokens,
         )
-    tile = None
-    if rank < len(tiles):
-        y0, y1, x0, x1 = tiles[rank]
+    # Every tile retains the complete temporal axis. Round-robin ownership
+    # matches root's receive order, including uneven/empty rank assignments.
+    # Retain local RGB until one final collection phase; never all-gather or
+    # synchronize the entire decode group after each tile.
+    decoded = {}
+    for index in range(rank, len(tiles), world):
+        y0, y1, x0, x1 = tiles[index]
         value = vae.post_quant_conv(z[..., y0:y1, x0:x1].contiguous())
-        tile = vae.decoder(value, output_frame_indices=frame_indices)
+        decoded[index] = vae.decoder(value, output_frame_indices=frame_indices)
         del value
-    metadata = (tile.shape[2], tile.dtype) if rank == 0 else None
+    metadata = (decoded[0].shape[2], decoded[0].dtype) if rank == 0 else None
     frames_t, dtype = group.broadcast_object(metadata, src=0) if group else metadata
     if rank != 0:
-        if tile is not None:
+        for index in range(rank, len(tiles), world):
+            tile = decoded.pop(index)
             group.send(tile.contiguous(), dst=0)
+            del tile
         return None
 
     frames = z.new_zeros(
@@ -151,8 +182,11 @@ def decode_full_time(vae, z, on_frames=None):
     weights = torch.zeros(
         (height * scale, width * scale), device=z.device, dtype=torch.float32
     )
-    for owner, (y0, y1, x0, x1) in enumerate(tiles):
-        if owner:
+    for index, (y0, y1, x0, x1) in enumerate(tiles):
+        owner = index % world
+        if owner == 0:
+            tile = decoded.pop(index)
+        else:
             tile = group.recv(
                 torch.Size((z.shape[0], 3, frames_t, (y1-y0)*scale, (x1-x0)*scale)),
                 dtype=dtype, src=owner,
@@ -180,6 +214,15 @@ def configure_full_time_decode(vae):
         or vae.decoder.config.patch_size_t != vae.vae_ratio_t
     ):
         raise ValueError("LightVAE projection scales must match the native H3 latent ratios")
+    tile_pixels = vae.sglang_config.lightvae_full_time_tile_size
+    halo = max(1, math.ceil(vae.decoder_tile_overlap_min / vae.vae_ratio))
+    if tile_pixels and (
+        tile_pixels % vae.vae_ratio or tile_pixels // vae.vae_ratio <= 2 * halo
+    ):
+        raise ValueError(
+            "LightVAE full-time tile size must be a multiple of the spatial "
+            f"scale ({vae.vae_ratio}) and exceed {2 * halo * vae.vae_ratio} pixels"
+        )
     chunk = vae.sglang_config.lightvae_chunk_tokens
     for block in vae.decoder.transformer_blocks:
         if (

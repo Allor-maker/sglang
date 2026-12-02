@@ -794,6 +794,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 raise ValueError(
                     "LightVAE full-time decode requires NPU and a LightVAE checkpoint"
                 )
+            if self.pipeline_config.vae_config.lightvae_full_time_tile_size < 0:
+                raise ValueError("LightVAE full-time tile size must be nonnegative")
             if self.pipeline_config.vae_config.lightvae_chunk_tokens < 1:
                 raise ValueError("LightVAE chunk tokens must be positive")
             if self.enable_torch_compile:

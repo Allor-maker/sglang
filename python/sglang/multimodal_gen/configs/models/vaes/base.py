@@ -118,6 +118,7 @@ class VAEConfig(ModelConfig):
     taehv_spatial_parallel: bool = False
     lightvae_full_time: bool = False
     lightvae_chunk_tokens: int = 1024
+    lightvae_full_time_tile_size: int = 256
 
     def __post_init__(self):
         self.blend_num_frames = (
@@ -265,6 +266,15 @@ class VAEConfig(ModelConfig):
             help="Experimental NPU H3 LightVAE: full-time spatial tiles, "
             "chunked FFN/RGB projection, RGB gathered only on rank 0. "
             "Changes temporal attention context and requires quality validation.",
+        )
+        parser.add_argument(
+            f"--{prefix}.lightvae-full-time-tile-size",
+            type=int,
+            dest=f"{prefix.replace('-', '_')}.lightvae_full_time_tile_size",
+            default=None,
+            help="Maximum full-time LightVAE spatial tile side in output pixels, "
+            "including halo. Multiple tiles per decode rank are allowed. "
+            "0 keeps the original one-core-per-rank full-time grid.",
         )
         parser.add_argument(
             f"--{prefix}.lightvae-chunk-tokens",
