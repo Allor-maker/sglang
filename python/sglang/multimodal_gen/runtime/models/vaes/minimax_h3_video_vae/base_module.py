@@ -100,6 +100,19 @@ class FeedForward(nn.Module):
         self.w2 = nn.Linear(inner_dim, dim_out, bias=bias)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        chunk = getattr(self, "chunk_tokens", 0)
+        if not chunk or self.training or hidden_states.shape[1] <= chunk:
+            return self._forward(hidden_states)
+        output = None
+        for start in range(0, hidden_states.shape[1], chunk):
+            part = self._forward(hidden_states[:, start : start + chunk])
+            if output is None:
+                output = part.new_empty((*hidden_states.shape[:-1], part.shape[-1]))
+            output[:, start : start + part.shape[1]].copy_(part)
+            del part
+        return output
+
+    def _forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.w1(hidden_states)
 
         if self.use_gated:

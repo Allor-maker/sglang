@@ -364,7 +364,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
             result.add_check("output", batch.output, [V.is_tensor, V.with_dims(4)])
             return result
         spatial_peer = (
-            server_args.pipeline_config.vae_config.taehv_spatial_parallel
+            (
+                server_args.pipeline_config.vae_config.taehv_spatial_parallel
+                or server_args.pipeline_config.vae_config.lightvae_full_time
+            )
             and model_parallel_is_initialized()
             and get_decode_parallel_group_coordinator().rank_in_group != 0
         )
@@ -736,15 +739,19 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 server_args.disable_autocast,
                 enabled=visual_autocast_enabled,
             ):
-                video_decode = (
-                    tiny_decoder.decode
-                    if tiny_decoder is not None
-                    else self._get_vae_decode_fn(
+                full_time_decode = getattr(
+                    selected_video_vae, "lightvae_full_time_decode", None
+                )
+                if full_time_decode is not None:
+                    video_decode = full_time_decode
+                elif tiny_decoder is not None:
+                    video_decode = tiny_decoder.decode
+                else:
+                    video_decode = self._get_vae_decode_fn(
                         selected_video_vae,
                         server_args,
                         decode_fn=selected_video_vae.decode_base,
                     )
-                )
                 finish_frames = functools.partial(
                     self._finish_visual_frames,
                     batch,
@@ -775,8 +782,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     ):
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)
                         if decoded is None and not (
-                            tiny_decoder is not None
-                            and tiny_decoder.spatial_parallel
+                            (
+                                (tiny_decoder is not None and tiny_decoder.spatial_parallel)
+                                or full_time_decode is not None
+                            )
                             and model_parallel_is_initialized()
                             and get_decode_parallel_group_coordinator().rank_in_group != 0
                         ):
@@ -800,8 +809,8 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         stream.abort()
                     raise
                 if output_file_paths is None and decoded is not None:
-                    # Spatial TAEHV peers send only their cores; the output
-                    # rank alone owns and postprocesses the assembled video.
+                    # Spatial TAEHV/full-time LightVAE peers send their tiles;
+                    # only the output rank postprocesses the assembled video.
                     visual_frames = finish_frames(decoded, runtime_owned=True)
                 del decoded
 

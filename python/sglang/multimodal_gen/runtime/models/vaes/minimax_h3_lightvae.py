@@ -153,6 +153,12 @@ def load_minimax_h3_lightvae_decoder(vae, path):
             assign=next(module.parameters()).device.type == "cpu",
         )
     vae.decoder.register_to_config(num_layers=len(kept))
+    if vae.sglang_config.lightvae_full_time:
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_lightvae_full_time import (
+            configure_full_time_decode,
+        )
+
+        configure_full_time_decode(vae)
     stat = os.stat(path)
     vae._decode_dtype_cache_tag = f"|lightvae:{path}:{stat.st_size}:{stat.st_mtime_ns}"
     logger.info(

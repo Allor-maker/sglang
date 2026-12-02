@@ -116,6 +116,8 @@ class VAEConfig(ModelConfig):
     auto_parallel_decode_min_latent_elements_per_rank: int = 4096
     taehv_checkpoint_path: str | None = None
     taehv_spatial_parallel: bool = False
+    lightvae_full_time: bool = False
+    lightvae_chunk_tokens: int = 1024
 
     def __post_init__(self):
         self.blend_num_frames = (
@@ -254,6 +256,22 @@ class VAEConfig(ModelConfig):
             default=None,
             help="Experimental MiniMax H3 TAEHV spatial tiling across decode ranks. "
             "Keeps full temporal context; assembles RGB only on the output rank.",
+        )
+        parser.add_argument(
+            f"--{prefix}.lightvae-full-time",
+            action=StoreBoolean,
+            dest=f"{prefix.replace('-', '_')}.lightvae_full_time",
+            default=None,
+            help="Experimental NPU H3 LightVAE: full-time spatial tiles, "
+            "chunked FFN/RGB projection, RGB gathered only on rank 0. "
+            "Changes temporal attention context and requires quality validation.",
+        )
+        parser.add_argument(
+            f"--{prefix}.lightvae-chunk-tokens",
+            type=int,
+            dest=f"{prefix.replace('-', '_')}.lightvae_chunk_tokens",
+            default=None,
+            help="Maximum tokens per LightVAE full-time FFN/output projection chunk.",
         )
         parser.add_argument(
             f"--{prefix}.parallel-decode-mode",

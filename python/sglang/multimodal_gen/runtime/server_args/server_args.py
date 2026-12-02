@@ -789,6 +789,15 @@ class ServerArgs(DisaggServerArgsMixin):
                 os.path.expanduser(self.minimax_h3_lightvae_decoder_path)
             ):
                 raise ValueError("MiniMax H3 LightVAE decoder file does not exist")
+        if getattr(self.pipeline_config.vae_config, "lightvae_full_time", False):
+            if not current_platform.is_npu() or not self.minimax_h3_lightvae_decoder_path:
+                raise ValueError(
+                    "LightVAE full-time decode requires NPU and a LightVAE checkpoint"
+                )
+            if self.pipeline_config.vae_config.lightvae_chunk_tokens < 1:
+                raise ValueError("LightVAE chunk tokens must be positive")
+            if self.enable_torch_compile:
+                raise ValueError("LightVAE full-time decode currently requires eager execution")
         if self.enable_minimax_h3_audio_vae_npu_fir:
             from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
                 MiniMaxH3PipelineConfig,

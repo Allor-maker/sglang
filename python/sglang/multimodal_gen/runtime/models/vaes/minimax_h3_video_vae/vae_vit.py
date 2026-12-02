@@ -369,7 +369,61 @@ class ViT3DDecoder(ViTBase):
     def _pack_latents(self, x: torch.Tensor) -> torch.Tensor:
         return _pack_tensors_3d(x, 1, 1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _project_chunked(self, hidden_states, latent_size, frame_indices):
+        """Project bounded spatial token groups, writing retained RGB directly."""
+        temporal, height, width = latent_size
+        patch = self.config.patch_size
+        patch_t = self.config.patch_size_t
+        if frame_indices is None:
+            frame_indices = range(temporal * patch_t)
+        by_time = [[] for _ in range(temporal)]
+        for destination, source in enumerate(frame_indices):
+            by_time[source // patch_t].append((source % patch_t, destination))
+        output = None
+        limit = self.projection_chunk_tokens
+        # Flattened spatial tokens are row-major. Keep both the projection and
+        # its RGB layout conversion bounded; never build a second full RGB clip.
+        output_dtype = (
+            torch.get_autocast_dtype(hidden_states.device.type)
+            if torch.is_autocast_enabled(hidden_states.device.type)
+            else hidden_states.dtype
+        )
+        rows_per_chunk = max(1, limit // width)
+        for t, destinations in enumerate(by_time):
+            if not destinations:
+                continue
+            for y in range(0, height, rows_per_chunk):
+                row_count = min(rows_per_chunk, height - y)
+                for x in range(0, width, limit):
+                    count = min(limit, width - x)
+                    start = (t * height + y) * width + x
+                    part = self.norm_out(
+                        hidden_states[:, start : start + row_count * count]
+                    )
+                    with _cuda_autocast_disabled(part):
+                        part = _linear_with_module_dtype(self.proj_out, part, part.dtype)
+                    part = part.reshape(
+                        part.shape[0], row_count, count, 3, patch_t, patch, patch
+                    )
+                    part = part.permute(0, 3, 4, 1, 5, 2, 6).reshape(
+                        part.shape[0], 3, patch_t, row_count * patch, count * patch
+                    )
+                    if output is None:
+                        output = part.new_empty(
+                            (part.shape[0], 3, len(frame_indices),
+                             height * patch, width * patch),
+                            dtype=output_dtype,
+                        )
+                    for phase, destination in destinations:
+                        output[
+                            :, :, destination,
+                            y * patch : (y + row_count) * patch,
+                            x * patch : (x + count) * patch,
+                        ].copy_(part[:, :, phase])
+                    del part
+        return output
+
+    def forward(self, x: torch.Tensor, *, output_frame_indices=None) -> torch.Tensor:
         B, C, latent_T, latent_H, latent_W = x.shape
         patch_size = self.config.patch_size
         patch_size_t = self.config.patch_size_t
@@ -454,6 +508,13 @@ class ViT3DDecoder(ViTBase):
                 )
 
         hidden_states = self.forward_transformer_blocks(hidden_states, rotary_pos_emb)
+
+        if getattr(self, "projection_chunk_tokens", 0) and not self.training:
+            if self.mask_enabled:
+                raise ValueError("Chunked LightVAE projection does not support token masking")
+            return self._project_chunked(
+                hidden_states[:, :num_patches], latent_size, output_frame_indices
+            )
 
         hidden_states = self.norm_out(hidden_states)
 
