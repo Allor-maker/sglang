@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool
     SGLANG_DIFFUSION_STAGE_LOGGING: bool
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
+    SGLANG_H3_LASER_SP8_PAD_HEADS: bool
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
@@ -324,6 +325,7 @@ _register_bool("SGLANG_DIFFUSION_STAGE_LOGGING")
 # under `--performance-mode auto` with server warmup. Set to disable the
 # promotion without giving up the rest of the auto performance policy.
 _register_bool("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY")
+_register_bool("SGLANG_H3_LASER_SP8_PAD_HEADS")
 # Plan slots in the MiniMax-H3 --minimax-h3-adaln-online GPU slab
 # (9.25 MiB per slot-timestep; 64 x width 4 = 2.31 GiB). A request needs
 # up to num_inference_steps slots; the default covers the 50-step
