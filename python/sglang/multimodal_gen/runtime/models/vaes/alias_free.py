@@ -179,6 +179,9 @@ class LowPassFilter1d(nn.Module):
 
 
 class UpSample1d(nn.Module):
+    # Enabled by the MiniMax-H3 audio decoder only.
+    use_npu_polyphase = False
+
     def __init__(self, ratio=2, kernel_size=None):
         super().__init__()
         self.ratio = ratio
@@ -198,7 +201,35 @@ class UpSample1d(nn.Module):
         )
         self.register_buffer("filter", filter)
 
+    def _forward_polyphase(self, x):
+        batch, channels, _ = x.shape
+        taps = self.kernel_size // self.stride
+        weight = (
+            self.filter.reshape(1, 1, taps, self.stride)
+            .permute(0, 3, 1, 2)
+            .flip(-1)
+            .expand(channels, -1, -1, -1)
+            .reshape(channels * self.stride, 1, taps)
+        )
+        x = F.pad(x, (self.pad, self.pad), mode="replicate")
+        out = F.conv1d(x, weight, padding=taps - 1, groups=channels)
+        out = (
+            out.reshape(batch, channels, self.stride, -1)
+            .transpose(2, 3)
+            .reshape(batch, channels, -1)
+        )
+        out.mul_(self.ratio)
+        return out[..., self.pad_left : -self.pad_right]
+
     def forward(self, x):
+        if (
+            self.use_npu_polyphase
+            and x.device.type == "npu"
+            and x.dtype == self.filter.dtype == torch.float32
+            and self.ratio == 2
+            and self.kernel_size == 12
+        ):
+            return self._forward_polyphase(x)
         _, C, _ = x.shape
 
         x = F.pad(x, (self.pad, self.pad), mode="replicate")
