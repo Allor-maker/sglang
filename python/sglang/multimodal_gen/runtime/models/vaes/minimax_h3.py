@@ -213,8 +213,10 @@ class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
                     module.use_npu_polyphase = True
                     count += 1
             logger.info(
-                "MiniMax H3 audio VAE: enabled NPU polyphase FIR on %d upsamplers",
+                "MiniMax H3 audio VAE: enabled NPU polyphase on %d FIR "
+                "and %d stage upsamplers (FP32)",
                 count,
+                sum(len(stage) for stage in self.decoder.ups),
             )
         self.config = config
 
