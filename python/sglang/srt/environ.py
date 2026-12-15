@@ -338,6 +338,12 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
+    # Multimodal output encoding
+    # ===================================================================
+    # Experimental CPU MP4 backend; otherwise keep the FFmpeg subprocess path.
+    SGLANG_USE_PYAV_VIDEO_ENCODER = EnvBool(False)
+
+    # ===================================================================
     # Model configuration, discovery, and weight loading
     # ===================================================================
     SGLANG_USE_MODELSCOPE = EnvBool(False)
