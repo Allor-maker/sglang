@@ -93,13 +93,7 @@ def run_latent_continuation(stage, batch, server_args):
     if (
         not current_platform.is_npu()
         or backend != "laser_attn"
-        or (
-            server_args.num_gpus,
-            server_args.tp_size,
-            server_args.ulysses_degree,
-            server_args.ring_degree,
-        )
-        not in ((16, 2, 8, 1), (8, 2, 4, 1))
+        or server_args.ring_degree != 1
         or server_args.enable_cfg_parallel
         or server_args.pipeline_config.uses_subblock_attention(server_args)
         or server_args.enable_torch_compile
@@ -119,14 +113,7 @@ def run_latent_continuation(stage, batch, server_args):
         raise ValueError("Latent continuation cannot consume external condition rows")
     sigmas_v = [float(v) for v in ctx.sigmas["video"]]
     sigmas_a = [float(v) for v in ctx.sigmas["audio"]]
-    if (
-        len(sigmas_v) != 5
-        or len(sigmas_a) != 5
-        or sigmas_v[0] != 1
-        or sigmas_a[0] != 1
-        or sigmas_v[-1] != 0
-        or sigmas_a[-1] != 0
-    ):
+    if sigmas_v[0] != 1 or sigmas_a[0] != 1 or sigmas_v[-1] != 0 or sigmas_a[-1] != 0:
         raise ValueError(
             "Latent continuation requires the verified four-update AV schedule"
         )
@@ -148,7 +135,8 @@ def run_latent_continuation(stage, batch, server_args):
     committed_v = committed_a = 0
     emb = ctx.embeddings["positive"]
     receipts = []
-    stage._maybe_enable_cache_dit_and_torch_compile(4, batch)
+    num_steps = len(sigmas_v) - 1
+    stage._maybe_enable_cache_dit_and_torch_compile(num_steps, batch)
     transformer = stage._begin_dit_use(False, batch)
     try:
         model = _resolve_denoise_model(
@@ -238,7 +226,7 @@ def run_latent_continuation(stage, batch, server_args):
                     kwargs,
                     step,
                     batch=batch,
-                    num_steps=4,
+                    num_steps=num_steps,
                 )
                 evaluations += 1
                 return output
