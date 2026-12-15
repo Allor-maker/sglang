@@ -99,7 +99,7 @@ def run_latent_continuation(stage, batch, server_args):
             server_args.ulysses_degree,
             server_args.ring_degree,
         )
-        != (16, 2, 8, 1)
+        not in ((16, 2, 8, 1), (8, 2, 4, 1))
         or server_args.enable_cfg_parallel
         or server_args.pipeline_config.uses_subblock_attention(server_args)
         or server_args.enable_torch_compile
@@ -112,7 +112,7 @@ def run_latent_continuation(stage, batch, server_args):
     ):
         raise ValueError(
             "Latent chunking requires eager dense BF16 Ascend T2VA "
-            "with LaserAttention, TP2/Ulysses8/Ring1, and Cache-DiT disabled"
+            "with LaserAttention, TP2/Ulysses4 or Ulysses8/Ring1, and Cache-DiT disabled"
         )
     ctx = _resolve_full_loop_context(batch)
     if ctx.keyframe is not None or ctx.is_ref2va:
