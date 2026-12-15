@@ -569,6 +569,28 @@ class GenerationTimer:
 
 
 @contextmanager
+def log_output_timing(logger: logging.Logger, operation: str):
+    """Log host wall time for output diagnostics, without implicit device waits.
+
+    Callers must explicitly wait for asynchronous device work when they need
+    its completion included. Nested timings overlap and must not be summed.
+    """
+    enabled = os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
+    if not enabled:
+        yield
+        return
+
+    pid = os.getpid()
+    logger.info("[Output timing pid=%d] %s started", pid, operation)
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        logger.info("[Output timing pid=%d] %s elapsed=%.4f s", pid, operation, elapsed)
+
+
+@contextmanager
 def log_generation_timer(
     logger: logging.Logger,
     prompt: str,

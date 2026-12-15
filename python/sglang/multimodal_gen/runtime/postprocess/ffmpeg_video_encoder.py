@@ -9,7 +9,11 @@ from typing import Optional
 import imageio_ffmpeg
 import numpy as np
 
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger, log_output_timing
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
+
+
+logger = init_logger(__name__)
 
 
 def resolve_ffmpeg_exe() -> str:
@@ -156,26 +160,41 @@ def save_video_ffmpeg(
             f"scale={(width + 15) // 16 * 16}:{(height + 15) // 16 * 16}",
         ]
     command += [save_file_path]
-    with tempfile.TemporaryFile() as stderr:
-        with subprocess.Popen(
-            command,
-            env=local_media_subprocess_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr,
-        ) as process:
-            try:
-                for frame in frames:
-                    frame = np.asarray(frame)
-                    if frame.shape != first_frame.shape or frame.dtype != np.uint8:
-                        raise ValueError(
-                            "video frames must have matching shapes and uint8 dtype"
-                        )
-                    process.stdin.write(memoryview(np.ascontiguousarray(frame)))
-            finally:
-                process.stdin.close()
-            if process.wait() != 0:
-                stderr.seek(0)
-                raise RuntimeError(
-                    f"ffmpeg video encoding failed: {stderr.read().decode(errors='replace')}"
+    with log_output_timing(
+        logger,
+        f"ffmpeg_total preset={x264_preset or X264_PRESET} "
+        f"frames={len(frames)} size={width}x{height} path={save_file_path}",
+    ):
+        with tempfile.TemporaryFile() as stderr:
+            with log_output_timing(logger, "ffmpeg_spawn"):
+                process = subprocess.Popen(
+                    command,
+                    env=local_media_subprocess_env(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
                 )
+            with process:
+                try:
+                    # Pipe writes can wait for FFmpeg to consume/encode frames.
+                    with log_output_timing(logger, "ffmpeg_feed_frames"):
+                        for frame in frames:
+                            frame = np.asarray(frame)
+                            if (
+                                frame.shape != first_frame.shape
+                                or frame.dtype != np.uint8
+                            ):
+                                raise ValueError(
+                                    "video frames must have matching shapes and uint8 dtype"
+                                )
+                            process.stdin.write(memoryview(np.ascontiguousarray(frame)))
+                finally:
+                    with log_output_timing(logger, "ffmpeg_close_stdin"):
+                        process.stdin.close()
+                with log_output_timing(logger, "ffmpeg_wait"):
+                    return_code = process.wait()
+                if return_code != 0:
+                    stderr.seek(0)
+                    raise RuntimeError(
+                        f"ffmpeg video encoding failed: {stderr.read().decode(errors='replace')}"
+                    )

@@ -115,6 +115,7 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     configure_logger,
     init_logger,
+    log_output_timing,
 )
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
 from sglang.multimodal_gen.runtime.utils.perf_logger import (
@@ -1006,22 +1007,27 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         deferred: bool,
     ) -> None:
         req_label = req.request_id[:8] if req.request_id else "unnamed"
+        finalize_start = time.perf_counter()
         try:
-            with maybe_record_function(f"SAVE_OUTPUTS {req_label}"):
+            with (
+                log_output_timing(logger, f"worker_save_outputs req={req_label}"),
+                maybe_record_function(f"SAVE_OUTPUTS {req_label}"),
+            ):
                 self._materialize_output_transport(output_batch, req, save_output_paths)
             if req.is_warmup and not current_platform.is_cpu():
                 # A warmup saves no output, so nothing waits for its device work;
                 # drain it here or the next request's first blocking op pays for it.
                 torch.get_device_module().synchronize()
         finally:
-            self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
-            # saving can fail only on the output rank; it must still join the
-            # metrics collective, or its peers cannot serve the next request
-            collect_perf = (
-                req.perf_dump_path is not None or envs.SGLANG_DIFFUSION_STAGE_LOGGING
-            )
-            if collect_perf and not req.is_warmup:
-                self._record_replica_peak_memory(output_metrics)
+            with log_output_timing(logger, f"worker_output_metrics req={req_label}"):
+                self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
+                # saving can fail only on the output rank; it must still join the
+                # metrics collective, or its peers cannot serve the next request
+                collect_perf = (
+                    req.perf_dump_path is not None or envs.SGLANG_DIFFUSION_STAGE_LOGGING
+                )
+                if collect_perf and not req.is_warmup:
+                    self._record_replica_peak_memory(output_metrics)
 
         if (
             self.is_output_rank
@@ -1043,14 +1049,25 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             elif not deferred:
                 # Deferred finalize keeps the allocator cache: releasing it while
                 # the next request is mid-forward causes cudaFree/cudaMalloc churn.
-                with maybe_record_function("EMPTY_CACHE"):
+                with (
+                    log_output_timing(logger, f"empty_cache req={req_label}"),
+                    maybe_record_function("EMPTY_CACHE"),
+                ):
                     torch.get_device_module().empty_cache()
 
-        if req.perf_dump_path is not None or envs.SGLANG_DIFFUSION_STAGE_LOGGING:
-            if not req.is_warmup:
-                PerformanceLogger.log_request_summary(metrics=output_batch.metrics)
+        with log_output_timing(logger, f"worker_perf_report req={req_label}"):
+            if req.perf_dump_path is not None or envs.SGLANG_DIFFUSION_STAGE_LOGGING:
+                if not req.is_warmup:
+                    PerformanceLogger.log_request_summary(metrics=output_batch.metrics)
 
-        self._dump_perf_report(req, output_batch)
+            self._dump_perf_report(req, output_batch)
+        if os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1":
+            logger.info(
+                "[Output timing pid=%d] worker_finalize_total req=%s elapsed=%.4f s",
+                os.getpid(),
+                req_label,
+                time.perf_counter() - finalize_start,
+            )
 
     def _can_defer_finalize(self, req: Req) -> bool:
         # Perf-instrumented requests stay synchronous: their finalize runs a

@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
+    log_output_timing,
     log_saved_output,
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
@@ -893,7 +894,8 @@ def _try_save_video_with_audio(
     x264_preset: Optional[str] = None,
 ) -> bool:
     """Encode video and audio in one ffmpeg pass when audio is available."""
-    audio_np = _normalize_audio_to_numpy(audio)
+    with log_output_timing(logger, "audio_to_cpu_and_normalize"):
+        audio_np = _normalize_audio_to_numpy(audio)
     if audio_np is None:
         return False
 
@@ -909,9 +911,10 @@ def _try_save_video_with_audio(
             raise RuntimeError(
                 "scipy is required to mux audio into mp4 (pip install scipy)"
             )
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            tmp_wav_path = f.name
-        scipy_wavfile.write(tmp_wav_path, selected_sr, audio_np)
+        with log_output_timing(logger, "audio_write_wav"):
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                tmp_wav_path = f.name
+            scipy_wavfile.write(tmp_wav_path, selected_sr, audio_np)
         x264.save_video_ffmpeg(
             save_file_path,
             frames,
@@ -1039,24 +1042,35 @@ def _sample_to_uint8_frames(sample: Any) -> list[Any]:
         # sample is raw tensor
         if sample.dim() == 3:
             sample = sample.unsqueeze(1)
-        sample = (sample * 255).clamp(0, 255).to(torch.uint8)
-        videos = sample.permute(1, 2, 3, 0).contiguous()
-        if videos.device.type == "cuda":
-            try:
-                host_videos = torch.empty(
-                    videos.shape,
-                    dtype=videos.dtype,
-                    device="cpu",
-                    pin_memory=True,
-                )
-            except RuntimeError:
-                videos = videos.cpu().numpy()
+        timing_enabled = (
+            os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
+        )
+        if timing_enabled and sample.device.type != "cpu":
+            with log_output_timing(logger, "frames_wait_before_conversion"):
+                torch.get_device_module(sample.device.type).synchronize(sample.device)
+        with log_output_timing(logger, "frames_uint8_and_layout"):
+            sample = (sample * 255).clamp(0, 255).to(torch.uint8)
+            videos = sample.permute(1, 2, 3, 0).contiguous()
+            if timing_enabled and videos.device.type != "cpu":
+                # Separate conversion completion from the blocking host copy.
+                torch.get_device_module(videos.device.type).synchronize(videos.device)
+        with log_output_timing(logger, "frames_to_cpu"):
+            if videos.device.type == "cuda":
+                try:
+                    host_videos = torch.empty(
+                        videos.shape,
+                        dtype=videos.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                except RuntimeError:
+                    videos = videos.cpu().numpy()
+                else:
+                    host_videos.copy_(videos, non_blocking=True)
+                    torch.cuda.current_stream(videos.device).synchronize()
+                    videos = host_videos.numpy()
             else:
-                host_videos.copy_(videos, non_blocking=True)
-                torch.cuda.current_stream(videos.device).synchronize()
-                videos = host_videos.numpy()
-        else:
-            videos = videos.cpu().numpy()
+                videos = videos.cpu().numpy()
         return list(videos)
 
     if not isinstance(sample, np.ndarray):
@@ -1180,13 +1194,14 @@ def save_materialized_output(
                 x264_preset=x264_preset,
             )
 
-            _maybe_mux_audio_into_mp4(
-                save_file_path=save_file_path,
-                audio=materialized.audio,
-                frames=materialized.frames,
-                fps=materialized.fps,
-                audio_sample_rate=audio_sample_rate,
-            )
+            with log_output_timing(logger, "audio_mux_fallback"):
+                _maybe_mux_audio_into_mp4(
+                    save_file_path=save_file_path,
+                    audio=materialized.audio,
+                    frames=materialized.frames,
+                    fps=materialized.fps,
+                    audio_sample_rate=audio_sample_rate,
+                )
     elif len(materialized.frames) > 1:
         for i, image in enumerate(materialized.frames):
             parts = save_file_path.rsplit(".", 1)
@@ -1389,28 +1404,30 @@ def post_process_sample(
     if data_type == DataType.ACTION:
         return []
 
-    materialized = materialize_output_sample(
-        sample,
-        data_type,
-        fps,
-        enable_frame_interpolation=enable_frame_interpolation,
-        frame_interpolation_exp=frame_interpolation_exp,
-        frame_interpolation_scale=frame_interpolation_scale,
-        frame_interpolation_model_path=frame_interpolation_model_path,
-        enable_upscaling=enable_upscaling,
-        upscaling_model_path=upscaling_model_path,
-        upscaling_scale=upscaling_scale,
-    )
-    image_bytes = save_materialized_output(
-        materialized,
-        data_type,
-        save_file_path,
-        save_output=save_output,
-        return_image_bytes=image_bytes_out is not None,
-        audio_sample_rate=audio_sample_rate,
-        output_compression=output_compression,
-        x264_preset=x264_preset,
-    )
+    with log_output_timing(logger, f"materialize_frames path={save_file_path}"):
+        materialized = materialize_output_sample(
+            sample,
+            data_type,
+            fps,
+            enable_frame_interpolation=enable_frame_interpolation,
+            frame_interpolation_exp=frame_interpolation_exp,
+            frame_interpolation_scale=frame_interpolation_scale,
+            frame_interpolation_model_path=frame_interpolation_model_path,
+            enable_upscaling=enable_upscaling,
+            upscaling_model_path=upscaling_model_path,
+            upscaling_scale=upscaling_scale,
+        )
+    with log_output_timing(logger, f"save_materialized_output path={save_file_path}"):
+        image_bytes = save_materialized_output(
+            materialized,
+            data_type,
+            save_file_path,
+            save_output=save_output,
+            return_image_bytes=image_bytes_out is not None,
+            audio_sample_rate=audio_sample_rate,
+            output_compression=output_compression,
+            x264_preset=x264_preset,
+        )
     if image_bytes_out is not None:
         image_bytes_out.append(image_bytes)
     return materialized.frames
