@@ -92,14 +92,14 @@ def run_latent_continuation(stage, batch, server_args):
     )
     if (
         not current_platform.is_npu()
-        or backend != "laser_attn"
+        or backend not in ("laser_attn", "ascend_sparse_attn")
         or (
             server_args.num_gpus,
             server_args.tp_size,
             server_args.ulysses_degree,
             server_args.ring_degree,
         )
-        != (16, 2, 8, 1)
+        not in ((8, 2, 4, 1), (16, 2, 8, 1))
         or server_args.enable_cfg_parallel
         or server_args.pipeline_config.uses_subblock_attention(server_args)
         or server_args.enable_torch_compile
@@ -111,8 +111,9 @@ def run_latent_continuation(stage, batch, server_args):
         or batch.sampling_params.enable_spectrum
     ):
         raise ValueError(
-            "Latent chunking requires eager dense BF16 Ascend T2VA "
-            "with LaserAttention, TP2/Ulysses8/Ring1, and Cache-DiT disabled"
+            "Latent chunking requires eager BF16 Ascend T2VA with "
+            "laser_attn or ascend_sparse_attn, TP2/Ulysses4 (8 NPUs) or "
+            "TP2/Ulysses8 (16 NPUs), Ring1, and Cache-DiT disabled"
         )
     ctx = _resolve_full_loop_context(batch)
     if ctx.keyframe is not None or ctx.is_ref2va:
@@ -120,15 +121,18 @@ def run_latent_continuation(stage, batch, server_args):
     sigmas_v = [float(v) for v in ctx.sigmas["video"]]
     sigmas_a = [float(v) for v in ctx.sigmas["audio"]]
     if (
-        len(sigmas_v) != 5
-        or len(sigmas_a) != 5
+        len(sigmas_v) not in (4, 5)
+        or len(sigmas_a) != len(sigmas_v)
         or sigmas_v[0] != 1
         or sigmas_a[0] != 1
         or sigmas_v[-1] != 0
         or sigmas_a[-1] != 0
+        or any(not start > stop for start, stop in zip(sigmas_v, sigmas_v[1:]))
+        or any(not start > stop for start, stop in zip(sigmas_a, sigmas_a[1:]))
     ):
         raise ValueError(
-            "Latent continuation requires the verified four-update AV schedule"
+            "Latent continuation requires matching three- or four-update AV "
+            "schedules decreasing strictly from 1 to 0"
         )
     windows = plan_continuation_windows(
         plan.shape["frame_count"], server_args.minimax_h3_chunk_count
@@ -148,7 +152,8 @@ def run_latent_continuation(stage, batch, server_args):
     committed_v = committed_a = 0
     emb = ctx.embeddings["positive"]
     receipts = []
-    stage._maybe_enable_cache_dit_and_torch_compile(4, batch)
+    num_steps = len(sigmas_v) - 1
+    stage._maybe_enable_cache_dit_and_torch_compile(num_steps, batch)
     transformer = stage._begin_dit_use(False, batch)
     try:
         model = _resolve_denoise_model(
@@ -238,7 +243,7 @@ def run_latent_continuation(stage, batch, server_args):
                     kwargs,
                     step,
                     batch=batch,
-                    num_steps=4,
+                    num_steps=num_steps,
                 )
                 evaluations += 1
                 return output

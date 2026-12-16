@@ -1188,7 +1188,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     )
 
 
-def _minimax_h3_laser_sp8_padding(
+def _minimax_h3_npu_sp8_padding(
     local_heads: int, tp_size: int, ulysses_size: int, ring_size: int
 ) -> bool:
     return (
@@ -1229,14 +1229,19 @@ def _minimax_h3_attention_core_impl(
     if (
         ulysses_active
         and not ring_active
-        and attention._attention_backend_enum is AttentionBackendEnum.LASER_ATTN
-        and _minimax_h3_laser_sp8_padding(
+        and attention._attention_backend_enum
+        in (
+            AttentionBackendEnum.LASER_ATTN,
+            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
+            AttentionBackendEnum.FA,
+        )
+        and _minimax_h3_npu_sp8_padding(
             local_heads, attention.tp_size, get_ulysses_ctx()[0], 1
         )
     ):
         # Synthetic heads enter after RoPE and leave before the output projection.
         q, k, v = (nn.functional.pad(tensor, (0, 0, 0, 4)) for tensor in (q, k, v))
-        return _minimax_h3_sequential_dense_attention(
+        return _minimax_h3_sequential_attention(
             attention,
             q,
             k,
@@ -2948,7 +2953,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if ring_size <= 0:
             raise ValueError("MiniMax H3 ring size must be positive.")
         local_heads = arch.num_attention_heads // tp_size
-        if local_heads % ulysses_size and not _minimax_h3_laser_sp8_padding(
+        if local_heads % ulysses_size and not _minimax_h3_npu_sp8_padding(
             local_heads, tp_size, ulysses_size, ring_size
         ):
             raise ValueError(
@@ -3811,8 +3816,13 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 )
             local_heads = self.num_attention_heads // get_tp_world_size()
             if local_heads % ulysses_ws and not (
-                self._resolved_attention_backend is AttentionBackendEnum.LASER_ATTN
-                and _minimax_h3_laser_sp8_padding(
+                self._resolved_attention_backend
+                in (
+                    AttentionBackendEnum.LASER_ATTN,
+                    AttentionBackendEnum.ASCEND_SPARSE_ATTN,
+                    AttentionBackendEnum.FA,
+                )
+                and _minimax_h3_npu_sp8_padding(
                     local_heads, get_tp_world_size(), ulysses_ws, ring_ws
                 )
             ):
