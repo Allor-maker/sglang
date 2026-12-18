@@ -865,6 +865,7 @@ def _minimax_h3_sequential_attention(
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
     sparse_query_block_mask: torch.Tensor | None = None,
+    real_heads: int | None = None,
 ) -> torch.Tensor:
     """The exchange-attend-exchange the pipelined attention replaces."""
     impl = attention._attention_impl
@@ -876,15 +877,28 @@ def _minimax_h3_sequential_attention(
     # once per shape: leave no staging behind that later calls never use
     with uncached_a2a_staging():
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
-        out = impl.forward_varlen(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            cu_seqlens_host=cu_seqlens_host,
-            **attention_kwargs,
-        )
+        local_heads = q.shape[1]
+        active_heads = local_heads
+        if real_heads is not None:
+            _, rank = get_ulysses_ctx()
+            active_heads = max(0, min(local_heads, real_heads - rank * local_heads))
+        if active_heads == 0:
+            # Zero Q/K gives tied RF scores and a fully dense top-k mask.
+            # Synthetic heads have zero V/output; keep both collectives but
+            # do not run attention for them.
+            out = torch.zeros_like(q)
+        else:
+            out = impl.forward_varlen(
+                q[:, :active_heads],
+                k[:, :active_heads],
+                v[:, :active_heads],
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+                **attention_kwargs,
+            )
+            if active_heads != local_heads:
+                out = nn.functional.pad(out, (0, 0, 0, local_heads - active_heads))
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     if _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen):
         # nothing reads the alignment rows, and the pipeline leaves them zero
@@ -1249,6 +1263,7 @@ def _minimax_h3_attention_core_impl(
             cu_seqlens=cu_seqlens,
             cu_seqlens_host=cu_seqlens_host,
             max_seqlen=max_seqlen,
+            real_heads=local_heads,
         )[:, :local_heads].contiguous()
 
     if (
